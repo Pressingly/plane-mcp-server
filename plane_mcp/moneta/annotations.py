@@ -33,7 +33,7 @@ from plane_mcp.moneta.visibility import _registered_tools, enabled_actions
 
 READ_VERBS = frozenset({"get", "list", "retrieve", "search"})
 ADD_VERBS = frozenset({"create", "add", "attach"})
-READ_NAMES = frozenset({"me", "read", "count", "worklog_summary", "download_url"})
+READ_NAMES = frozenset({"me", "read", "read_description_image", "count", "worklog_summary", "download_url"})
 
 
 class Effect(IntEnum):
