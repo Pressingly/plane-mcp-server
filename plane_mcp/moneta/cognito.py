@@ -34,17 +34,19 @@ the stock verifier, so this adds no auth-bypass surface — it only enriches the
 identity forwarded downstream.
 
 This module imports no ``plane_mcp`` module other than the leaves
-:mod:`plane_mcp.moneta.refresh` and :mod:`plane_mcp.moneta.session_log`, so it
+:mod:`plane_mcp.moneta.bearer`, :mod:`plane_mcp.moneta.refresh` and
+:mod:`plane_mcp.moneta.session_log`, so it
 stays import-cycle-free as the module other fork modules build on.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from functools import partial
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 import jwt
@@ -53,11 +55,12 @@ from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy.models import UpstreamTokenSet
 from fastmcp.server.auth.providers.aws import AWSCognitoProvider
 from fastmcp.utilities.logging import get_logger
-from mcp.server.auth.provider import RefreshToken, TokenError
+from mcp.server.auth.provider import AuthorizationCode, RefreshToken, TokenError
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.routing import BaseRoute
 
 from plane_mcp.moneta import session_log
+from plane_mcp.moneta.bearer import VERIFIED, BearerVerdict, classify, jti_prefix, unclassified
 from plane_mcp.moneta.refresh import (
     RecentRefreshes,
     UpstreamRefreshUnavailable,
@@ -90,6 +93,10 @@ SESSION_REFRESH_CLIENT = "MCP session refresh failed (client)"
 SESSION_REFRESH_BACKGROUND = "MCP session refresh failed (background)"
 SESSION_REJECTED = "MCP session rejected (401)"
 SESSION_REFRESH_TOKEN_UNKNOWN = "MCP session refresh token unknown"
+SESSION_BEARER_REJECTED = "MCP session bearer rejected (401)"
+SESSION_ISSUED = "MCP session issued"
+SESSION_ROTATED = "MCP session rotated"
+SESSION_REVOKED = "MCP session token revoked"
 
 # Bounds the extra storage read made only to describe a failure, so a Valkey
 # outage does not double the stall of a request that is already failing.
@@ -240,12 +247,34 @@ class PlaneCognitoProvider(AWSCognitoProvider):
         loaded = await super().load_refresh_token(client, refresh_token)
         if loaded is None:
             _warn_session(
-                SESSION_REFRESH_TOKEN_UNKNOWN,
-                lambda: session_log.describe_identity(
-                    self._sealed_upstream_claims(refresh_token, "refresh"), client_id=client.client_id
-                ),
+                SESSION_REFRESH_TOKEN_UNKNOWN, partial(self._describe_unknown_refresh, refresh_token, client.client_id)
             )
         return loaded
+
+    def _describe_unknown_refresh(self, token: str, client_id: str | None) -> str:
+        """Why a refresh token is not in the store, judged from the token alone.
+
+        ``token_hash`` matches FastMCP's own ``Refresh token not found`` line and the
+        ``predecessor=`` of an earlier ``MCP session rotated`` line when the client
+        presented a refresh token that was already rotated.
+        """
+        verdict = self._classified(token, "refresh")
+        fields = {
+            "token_hash": session_log.fingerprint(token),
+            "reason": _unknown_refresh_reason(verdict, client_id),
+            "refresh_jti": jti_prefix(verdict.claims),
+            "issued_ago": verdict.fields()["issued_ago"],
+        }
+        return session_log.describe_identity(_sealed_claims_in(verdict.claims), client_id=client_id, extra=fields)
+
+    def _classified(self, token: str, token_use: str) -> BearerVerdict:
+        """:func:`classify`, which must never turn a 401 or ``invalid_grant`` into a 500."""
+        now = time.time()
+        try:
+            return classify(self.jwt_issuer, token, now, token_use)
+        except Exception as exc:
+            logger.warning("MCP session token not classified: token_use=%s error=%s", token_use, type(exc).__name__)
+            return unclassified(token_use, now)
 
     async def exchange_refresh_token(
         self,
@@ -265,14 +294,61 @@ class PlaneCognitoProvider(AWSCognitoProvider):
             return replayed
         upstream_token_id = await self._upstream_token_id_of(refresh_token.token, "refresh")
         if upstream_token_id is None:
-            return await self._exchange_with_upstream(client, refresh_token, scopes, upstream_token_id)
+            return await self._logged_exchange(client, refresh_token, scopes, upstream_token_id)
         async with self._get_refresh_lock(upstream_token_id):
             replayed = self._replayed_tokens(refresh_token, client)
             if replayed is not None:
                 return replayed
-            tokens = await self._exchange_with_upstream(client, refresh_token, scopes, upstream_token_id)
+            tokens = await self._logged_exchange(client, refresh_token, scopes, upstream_token_id)
             self._recent_refreshes.record(refresh_token, tokens)
             return tokens
+
+    async def _logged_exchange(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+        upstream_token_id: str | None,
+    ) -> OAuthToken:
+        started = time.monotonic()
+        tokens = await self._exchange_with_upstream(client, refresh_token, scopes, upstream_token_id)
+        elapsed = time.monotonic() - started
+        _log_session(
+            logging.INFO,
+            SESSION_ROTATED,
+            partial(self._describe_issued, client.client_id, tokens, refresh_token.token, elapsed),
+        )
+        return tokens
+
+    async def exchange_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
+    ) -> OAuthToken:
+        tokens = await super().exchange_authorization_code(client, authorization_code)
+        _log_session(logging.INFO, SESSION_ISSUED, partial(self._describe_issued, client.client_id, tokens))
+        return tokens
+
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        """Log every revocation: a revoked refresh token is otherwise indistinguishable from a lost one."""
+        _warn_session(SESSION_REVOKED, partial(_describe_revoked, token))
+        await super().revoke_token(token)
+
+    def _describe_issued(
+        self,
+        client_id: str | None,
+        tokens: OAuthToken,
+        predecessor: str | None = None,
+        duration_seconds: float | None = None,
+    ) -> str:
+        """Joins the issuance to later rejections: ``access_jti`` and ``refresh`` match their 401/refresh lines."""
+        access = self._verified_payload(tokens.access_token, "access") or {}
+        fields = {
+            "access_jti": jti_prefix(access),
+            "refresh": session_log.fingerprint(tokens.refresh_token) if tokens.refresh_token else None,
+            "predecessor": session_log.fingerprint(predecessor) if predecessor else None,
+            "expires_in": tokens.expires_in,
+            "exchange_ms": None if duration_seconds is None else int(duration_seconds * 1000),
+        }
+        return session_log.describe_identity(_sealed_claims_in(access), client_id=client_id, extra=fields)
 
     def _replayed_tokens(self, refresh_token: RefreshToken, client: OAuthClientInformationFull) -> OAuthToken | None:
         replayed = self._recent_refreshes.tokens(refresh_token.token, client.client_id)
@@ -353,23 +429,26 @@ class PlaneCognitoProvider(AWSCognitoProvider):
     async def _log_rejected_session(self, token: str) -> None:
         """Warn when a still-valid FastMCP token 401s because its upstream session failed.
 
-        An expired or forged FastMCP token is routine (the client refreshes) and
-        stays at DEBUG. A token that verifies points at the upstream side, including
-        a session whose stored state is gone (a Valkey flush logs every user here).
+        An expired or forged FastMCP token is routine (the client refreshes) and is
+        logged at INFO with its reason (:mod:`plane_mcp.moneta.bearer`). A token that
+        verifies points at the upstream side, including a session whose stored state
+        is gone (a Valkey flush logs every user here).
         """
-        payload = self._verified_payload(token, "access")
-        if payload is None:
-            logger.debug("load_access_token: upstream validation returned None (token invalid/expired)")
+        bearer = self._classified(token, "access")
+        if bearer.reason != VERIFIED:
+            _log_session(logging.INFO, SESSION_BEARER_REJECTED, lambda: session_log.render(bearer.fields()))
             return
+        payload = bearer.claims
         try:
-            token_set = await _bounded_lookup(self._stored_session(payload))
-            lookup = "missing"
+            upstream_token_id, token_set = await _bounded_lookup(self._stored_session(payload))
+            reason = _rejection_reason(upstream_token_id, token_set)
         except asyncio.TimeoutError:
-            token_set, lookup = None, "timeout"
-        _warn_session(SESSION_REJECTED, partial(_describe_rejected, token_set, payload, lookup))
+            token_set, reason = None, "timeout"
+        _warn_session(SESSION_REJECTED, partial(_describe_rejected, token_set, payload, reason))
 
-    async def _stored_session(self, payload: dict[str, Any]) -> UpstreamTokenSet | None:
-        return await self._stored_token_set(await self._upstream_token_id_for(payload))
+    async def _stored_session(self, payload: dict[str, Any]) -> tuple[str | None, UpstreamTokenSet | None]:
+        upstream_token_id = await self._upstream_token_id_for(payload)
+        return upstream_token_id, await self._stored_token_set(upstream_token_id)
 
     async def _stored_token_set(self, upstream_token_id: str | None) -> UpstreamTokenSet | None:
         """Stored upstream token set, or ``None`` on any miss; never raises."""
@@ -440,9 +519,10 @@ class PlaneCognitoProvider(AWSCognitoProvider):
             logger.warning(
                 "Cognito: could not resolve the upstream id_token for this session; "
                 "refusing to forward the access token (would resolve the wrong Plane user). "
-                "access-token sub=%s username=%s",
+                "access-token sub=%s username=%s access_jti=%s",
                 (validated.claims or {}).get("sub"),
                 (validated.claims or {}).get("username"),
+                jti_prefix(self._verified_payload(token, "access") or {}),
             )
             return None
 
@@ -501,18 +581,55 @@ class PlaneCognitoProvider(AWSCognitoProvider):
             return None
 
 
-def _warn_session(message: str, describe: Callable[[], str]) -> None:
-    """Log a session failure; never raises, because callers sit inside ``except`` blocks."""
+def _log_session(level: int, message: str, describe: Callable[[], str]) -> None:
+    """Log a session event; never raises, because callers sit inside ``except`` blocks."""
+    if not logger.isEnabledFor(level):
+        return
     try:
         context = describe()
     except Exception as exc:
         context = session_log.render({"context_error": type(exc).__name__})
-    logger.warning("%s: %s", message, context)
+    logger.log(level, "%s: %s", message, context)
 
 
-async def _bounded_lookup(lookup: Awaitable[UpstreamTokenSet | None]) -> UpstreamTokenSet | None:
+def _warn_session(message: str, describe: Callable[[], str]) -> None:
+    _log_session(logging.WARNING, message, describe)
+
+
+_Found = TypeVar("_Found")
+
+
+async def _bounded_lookup(lookup: Awaitable[_Found]) -> _Found:
     """Raises ``asyncio.TimeoutError`` after :data:`SESSION_LOOKUP_TIMEOUT_SECONDS`, nothing else."""
     return await asyncio.wait_for(lookup, timeout=SESSION_LOOKUP_TIMEOUT_SECONDS)
+
+
+def _rejection_reason(upstream_token_id: str | None, token_set: UpstreamTokenSet | None) -> str:
+    """Why a token that passed FastMCP's JWT checks was still refused."""
+    if upstream_token_id is None:
+        return "jti_unknown"
+    if token_set is None:
+        return "session_missing"
+    return "upstream_rejected"
+
+
+def _unknown_refresh_reason(verdict: BearerVerdict, client_id: str | None) -> str:
+    """A verified refresh token the store lacks was rotated, revoked or evicted; its log history says which."""
+    if verdict.reason != VERIFIED:
+        return verdict.reason
+    if verdict.claims.get("client_id") != client_id:
+        return "client_mismatch"
+    return "not_stored"
+
+
+def _describe_revoked(token: AccessToken | RefreshToken) -> str:
+    return session_log.render(
+        {
+            "token_use": "refresh" if isinstance(token, RefreshToken) else "access",
+            "client_id": token.client_id,
+            "token_hash": session_log.fingerprint(token.token),
+        }
+    )
 
 
 def _sealed_claims_in(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -524,9 +641,11 @@ def _flag(value: bool) -> str:
     return "true" if value else "false"
 
 
-def _describe_rejected(token_set: UpstreamTokenSet | None, payload: dict[str, Any], lookup: str) -> str:
+def _describe_rejected(token_set: UpstreamTokenSet | None, payload: dict[str, Any], reason: str) -> str:
+    extra = {"reason": reason, "access_jti": jti_prefix(payload)}
     if token_set is not None:
-        return session_log.describe_session(token_set)
+        return f"{session_log.describe_session(token_set)} {session_log.render(extra)}"
+    lookup = "timeout" if reason == "timeout" else "missing"
     return session_log.describe_identity(
-        _sealed_claims_in(payload), client_id=payload.get("client_id"), extra={"session_lookup": lookup}
+        _sealed_claims_in(payload), client_id=payload.get("client_id"), extra={"session_lookup": lookup, **extra}
     )
