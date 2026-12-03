@@ -120,6 +120,11 @@ async def _rotate_at_failure_age(session: Session, clock: Clock) -> tuple[dict, 
     return signed_in, response.json()
 
 
+def _records(caplog, prefix: str) -> list[logging.LogRecord]:
+    provider_records = (r for r in caplog.records if r.name == cognito.logger.name)
+    return [record for record in provider_records if record.getMessage().startswith(prefix)]
+
+
 def _claims_unverified(token: str) -> dict:
     return jwt.decode(token, options={"verify_signature": False})
 
@@ -141,6 +146,26 @@ def test_our_token_hash_matches_fastmcps_refresh_store_key():
 
     token = "a.refresh.token"
     assert session_log.fingerprint(token) == _hash_token(token)[:8]
+
+
+def _issuer(**overrides: str) -> JWTIssuer:
+    return JWTIssuer(**{"issuer": "https://a", "audience": "https://a", "signing_key": b"k" * 32, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("signed_by", "reason"),
+    [
+        ({"issuer": "https://other"}, "wrong_issuer"),
+        ({"audience": "https://other"}, "wrong_audience"),
+    ],
+)
+def test_a_correctly_signed_token_for_another_issuer_or_audience_is_named(signed_by, reason):
+    token = _issuer(**signed_by).issue_access_token(client_id="c", scopes=[], jti="other-jti", expires_in=60)
+
+    verdict = bearer.classify(_issuer(), token, time.time())
+
+    assert verdict.reason == reason
+    assert verdict.fields()["access_jti"] == "other-jt"
 
 
 def test_a_correctly_signed_expired_token_is_named_expired():
@@ -258,14 +283,13 @@ def test_a_forged_refresh_token_is_reported_without_its_claims(upstream, clock, 
         ("not-a-token", "bad_signature_or_malformed"),
         ("...", "bad_signature_or_malformed"),
         ("a.b", "bad_signature_or_malformed"),
-        ("refresh", "wrong_token_use"),
         ("foreign", "bad_signature_or_malformed"),
     ],
 )
 def test_every_bearer_rejection_names_its_reason(upstream, clock, session_log_lines, bearer_kind, reason):
     async def scenario(session: Session):
-        signed_in = await _sign_in(session)
-        tokens = {"refresh": signed_in["refresh_token"], "foreign": _jwt({"jti": "x", "exp": time.time() + 60})}
+        await _sign_in(session)
+        tokens = {"foreign": _jwt({"jti": "x", "exp": time.time() + 60})}
         token = tokens.get(bearer_kind, bearer_kind)
 
         assert await session.provider.load_access_token(token) is None
@@ -273,6 +297,21 @@ def test_every_bearer_rejection_names_its_reason(upstream, clock, session_log_li
         [line] = _lines(session_log_lines, f"{cognito.SESSION_BEARER_REJECTED}: ")
         assert _fields(line)["reason"] == reason
         _assert_no_secrets(session_log_lines, token)
+
+    _run(scenario)
+
+
+def test_the_revocation_probe_of_a_refresh_token_is_logged_only_at_debug(upstream, clock, session_log_lines):
+    async def scenario(session: Session):
+        signed_in = await _sign_in(session)
+        session_log_lines.set_level(logging.DEBUG, logger=cognito.logger.name)
+
+        assert await session.provider.load_access_token(signed_in["refresh_token"]) is None
+
+        [record] = _records(session_log_lines, f"{cognito.SESSION_BEARER_REJECTED}: ")
+        assert record.levelno == logging.DEBUG
+        assert _fields(record.getMessage())["reason"] == "wrong_token_use"
+        _assert_no_secrets(session_log_lines, signed_in["refresh_token"])
 
     _run(scenario)
 
@@ -310,7 +349,7 @@ def test_a_verified_bearer_without_a_jti_mapping_is_named_jti_unknown(upstream, 
     _run(scenario)
 
 
-def test_a_revoked_refresh_token_is_logged(upstream, clock, session_log_lines):
+def test_a_revoked_refresh_token_is_logged_at_info_once_revoked(upstream, clock, session_log_lines):
     async def scenario(session: Session):
         signed_in = await _sign_in(session)
         client = await session.provider.get_client(session.client_id)
@@ -318,9 +357,48 @@ def test_a_revoked_refresh_token_is_logged(upstream, clock, session_log_lines):
 
         await session.provider.revoke_token(loaded)
 
-        [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
-        assert _fields(line)["token_use"] == "refresh"
-        assert _fields(line)["token_hash"] == session_log.fingerprint(signed_in["refresh_token"])
+        assert await session.provider.load_refresh_token(client, signed_in["refresh_token"]) is None
+        [record] = _records(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
+        assert record.levelno == logging.INFO
+        assert _fields(record.getMessage())["token_use"] == "refresh"
+        assert _fields(record.getMessage())["token_hash"] == session_log.fingerprint(signed_in["refresh_token"])
         _assert_no_secrets(session_log_lines, signed_in["refresh_token"])
+
+    _run(scenario)
+
+
+def test_a_revoked_access_token_carries_no_hash_of_the_upstream_token(upstream, clock, session_log_lines):
+    async def scenario(session: Session):
+        signed_in = await _sign_in(session)
+        loaded = await session.provider.load_access_token(signed_in["access_token"])
+
+        await session.provider.revoke_token(loaded)
+
+        [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
+        assert _fields(line) == {"token_use": "access", "client_id": loaded.client_id}
+
+    _run(scenario)
+
+
+def test_a_failed_revocation_is_logged_as_failed_and_reraised(upstream, clock, session_log_lines, monkeypatch):
+    class StoreDown(Exception):
+        pass
+
+    async def refuse(*_args, **_kwargs):
+        raise StoreDown
+
+    async def scenario(session: Session):
+        signed_in = await _sign_in(session)
+        client = await session.provider.get_client(session.client_id)
+        loaded = await session.provider.load_refresh_token(client, signed_in["refresh_token"])
+        monkeypatch.setattr(session.provider._refresh_token_store, "delete", refuse)
+
+        with pytest.raises(StoreDown):
+            await session.provider.revoke_token(loaded)
+
+        assert _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ") == []
+        [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKE_FAILED}: ")
+        assert _fields(line)["error"] == "StoreDown"
+        assert _fields(line)["token_hash"] == session_log.fingerprint(signed_in["refresh_token"])
 
     _run(scenario)
