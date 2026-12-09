@@ -11,6 +11,7 @@ an email or a token value.
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 import jwt
@@ -375,7 +376,8 @@ def test_a_revoked_access_token_carries_no_hash_of_the_upstream_token(upstream, 
         await session.provider.revoke_token(loaded)
 
         [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
-        assert _fields(line) == {"token_use": "access", "client_id": loaded.client_id}
+        assert loaded.client_id == os.environ["OIDC_CLIENT_ID"]
+        assert _fields(line) == {"token_use": "access", "client_id": session_log.UPSTREAM_CLIENT_LABEL}
 
     _run(scenario)
 

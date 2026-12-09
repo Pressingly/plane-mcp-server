@@ -152,8 +152,8 @@ def get_cognito_http_mcp() -> FastMCP:
         os.environ["MCP_BASE_URL"],
         _required_scopes(),
         _allowed_client_redirect_uris(),
-        "set" if client_secret else "unset",
-        "set" if jwt_signing_key else "unset",
+        _presence(client_secret),
+        _presence(jwt_signing_key),
         "valkey" if os.getenv("MCP_OAUTH_STORAGE_URL", "").strip() else "file",
         os.getenv("PLANE_INTERNAL_BASE_URL") or os.getenv("PLANE_BASE_URL", "https://api.plane.so"),
     )
