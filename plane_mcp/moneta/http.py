@@ -107,6 +107,11 @@ def _required_scopes() -> list[str]:
     return scopes or ["openid"]
 
 
+def _presence(value: str | None) -> str:
+    """``set`` or ``unset``: how startup logs report an identifier that must not reach them."""
+    return "set" if value else "unset"
+
+
 def get_cognito_http_mcp() -> FastMCP:
     """Build the FastMCP instance whose sole auth layer is the Cognito provider."""
     client_secret = os.getenv("OIDC_CLIENT_SECRET", "")
@@ -141,9 +146,9 @@ def get_cognito_http_mcp() -> FastMCP:
     logger.info(
         "Cognito provider: pool=%s region=%s client_id=%s base_url=%s scopes=%s redirect_uris=%s secret=%s "
         "signing_key=%s storage=%s plane_base_url=%s",
-        os.environ["COGNITO_USER_POOL_ID"],
+        _presence(os.environ["COGNITO_USER_POOL_ID"]),
         os.environ["COGNITO_AWS_REGION"],
-        os.environ["OIDC_CLIENT_ID"],
+        _presence(os.environ["OIDC_CLIENT_ID"]),
         os.environ["MCP_BASE_URL"],
         _required_scopes(),
         _allowed_client_redirect_uris(),
@@ -170,7 +175,7 @@ def _issuer_provider(jwt_signing_key: str | None) -> PlaneIssuerProvider:
     logger.info(
         "Issuer provider: issuer=%s client_id=%s base_url=%s redirect_uris=%s storage=%s plane_base_url=%s",
         configured_issuer(),
-        os.environ["OIDC_CLIENT_ID"],
+        _presence(os.environ["OIDC_CLIENT_ID"]),
         os.environ["MCP_BASE_URL"],
         _allowed_client_redirect_uris(),
         "valkey" if os.getenv("MCP_OAUTH_STORAGE_URL", "").strip() else "file",
