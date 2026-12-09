@@ -42,6 +42,7 @@ from plane_mcp.moneta.issuer import (
     issuer_mode,
     platform_mode,
 )
+from plane_mcp.moneta.redact import Redactor
 from plane_mcp.moneta.storage import build_oauth_storage
 from plane_mcp.server import _configured, get_header_mcp
 
@@ -195,7 +196,11 @@ def _mcp_with(provider: PlaneCognitoProvider) -> FastMCP:
 
 
 class _JSONFormatter(logging.Formatter):
-    """JSON log formatter (duplicated from upstream __main__ to avoid coupling)."""
+    """JSON log formatter (duplicated from upstream __main__ to avoid coupling), with ids redacted."""
+
+    def __init__(self, redact: Redactor) -> None:
+        super().__init__()
+        self._redact = redact
 
     def format(self, record: logging.LogRecord) -> str:
         log_entry = {
@@ -209,7 +214,7 @@ class _JSONFormatter(logging.Formatter):
                 "type": type(record.exc_info[1]).__name__,
                 "message": str(record.exc_info[1]),
             }
-        return json.dumps(log_entry)
+        return self._redact(json.dumps(log_entry))
 
 
 _VALID_LOG_LEVELS: dict[str, int] = {
@@ -228,12 +233,13 @@ def _resolve_log_level() -> int:
 
 def _configure_logging() -> None:
     level = _resolve_log_level()
+    redact = Redactor.from_env()
     for name in ("fastmcp", "uvicorn", "uvicorn.error"):
         target = logging.getLogger(name)
         for handler in target.handlers[:]:
             target.removeHandler(handler)
         handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(_JSONFormatter())
+        handler.setFormatter(_JSONFormatter(redact))
         target.addHandler(handler)
         target.setLevel(level)
         target.propagate = False
