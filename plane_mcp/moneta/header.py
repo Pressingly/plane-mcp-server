@@ -23,6 +23,7 @@ from collections.abc import Mapping
 HEADER_AUTH_METHOD = "api_key_header"
 HEADER_BASE_URL_ENV = "PLANE_HEADER_INTERNAL_BASE_URL"
 COGNITO_POOL_ENV = "COGNITO_USER_POOL_ID"
+ISSUER_ENV = "OIDC_ISSUER_URL"  # FOSS-891: the OAuth server against an OIDC issuer (moneta.issuer)
 DEFAULT_PLANE_BASE_URL = "https://api.plane.so"
 FORWARDED_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded")
 
@@ -36,7 +37,7 @@ def _configured_header_base_url() -> str:
 
 
 def _cognito_mode() -> bool:
-    return bool(os.getenv(COGNITO_POOL_ENV, "").strip())
+    return bool(os.getenv(COGNITO_POOL_ENV, "").strip() or os.getenv(ISSUER_ENV, "").strip())
 
 
 def header_route_is_private() -> bool:
