@@ -340,6 +340,7 @@ There is no runtime discovery layer: an LLM sees the real surface on connect and
 | Variable | Purpose |
 |---|---|
 | `COGNITO_USER_POOL_ID` | Cognito user pool; **its presence switches http mode into Cognito mode** (`moneta.http.enabled()`). |
+| `OIDC_ISSUER_URL` | FOSS-891: an https OIDC issuer (Moneta's central broker) **instead of** `COGNITO_USER_POOL_ID`; also switches Cognito mode on (`moneta.issuer`). Discovery and JWKS from the issuer; upstream access tokens need `aud == OIDC_CLIENT_ID` and `token_use == access`; public PKCE client, so `OIDC_CLIENT_SECRET` is refused and `MCP_JWT_SIGNING_KEY` is required. |
 | `AWS_REGION` | Cognito region (e.g. `ap-southeast-1`). |
 | `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | Cognito app client (confidential). Secret also derives the Fernet key for OAuth-state + api-token caches. |
 | `MCP_OAUTH_STORAGE_URL` | `redis://valkey:6379/12` — Valkey DB 12, Fernet-encrypted OAuth state + minted-token cache. |

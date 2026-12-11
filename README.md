@@ -206,6 +206,10 @@ resource names or retired tool names (`list_workspaces` is always kept). PQL is 
 and a `list_workspaces` tool plus an optional `workspace_slug` argument on every tool select the
 workspace. See the MONETA half of `CLAUDE.md`.
 
+In http mode the fork runs its own MCP OAuth server in front of a Cognito pool (`COGNITO_USER_POOL_ID`) or, on Moneta
+customer clusters (FOSS-891), in front of an OIDC issuer (`OIDC_ISSUER_URL`, Moneta's central sign-in broker, as a public
+PKCE client). The issuer must allow `<MCP_BASE_URL>/auth/callback` as a redirect.
+
 ## Development
 
 ```bash

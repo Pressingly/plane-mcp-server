@@ -358,7 +358,10 @@ class PlaneCognitoProvider(AWSCognitoProvider):
     def _replayed_tokens(self, refresh_token: RefreshToken, client: OAuthClientInformationFull) -> OAuthToken | None:
         replayed = self._recent_refreshes.tokens(refresh_token.token, client.client_id)
         if replayed is not None:
-            logger.info("Replayed tokens for a refresh token rotated moments ago (client=%s)", client.client_id)
+            logger.info(
+                "Replayed tokens for a refresh token rotated moments ago (client=%s)",
+                session_log.loggable_client_id(client.client_id),
+            )
         return replayed
 
     async def _upstream_token_id_of(self, token: str, token_use: str) -> str | None:
