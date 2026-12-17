@@ -85,7 +85,7 @@ Coercion runs before validation so an argument is judged by the value it repairs
 
 ### Tools (`tools/`)
 
-One action-dispatch tool per Plane resource: **30 tools, 207 actions, ~67k chars advertised**. `tools/__init__.py` re-exports `register_tools`, so `server.py` and `__main__.py` see a single entry point.
+One action-dispatch tool per Plane resource: **33 tools, 233 actions, ~74k chars advertised**. `tools/__init__.py` re-exports `register_tools`, so `server.py` and `__main__.py` see a single entry point.
 
 One module per resource, each exporting `NAME`, `ACTIONS`, `LEGACY` and `register(mcp)`. `ACTIONS` is the single source of truth: the tool description and its `ToolAnnotations` are generated from it, and the conformance suite asserts they agree with the function signature. See `tools/README.md` for the full convention.
 
@@ -186,7 +186,8 @@ Upstream files touched (the entire upstream footprint):
 | File | Hook |
 |---|---|
 | `__main__.py` | http mode → `moneta.http.run()` when `moneta.http.enabled()` (i.e. `COGNITO_USER_POOL_ID` set), else upstream Plane-OAuth+SSE |
-| `client.py` | `_workspace_slug` calls `workspace_for(...)`; `get_plane_client_context` calls `bearer_for(...)` and `build_plane_client(...)` |
+| `client.py` | `_workspace_slug` calls `workspace_for(...)`; `get_plane_client_context` calls `base_url_for(...)`, `bearer_for(...)` and `build_plane_client(...)` |
+| `auth/plane_header_auth_provider.py` | `verify_token` refuses a proxied caller via `refuses_proxied_caller(...)`; `_validate_api_key` takes its base from `header_base_url()` |
 | `server.py` | `_configured` imports `ValidateActionArguments` from `moneta.middleware` (tolerates the injected `workspace_slug`) and returns `apply_moneta_surface(mcp)` after `register_tools` |
 
 `tools/__init__.py` is untouched: the fork surface is applied in `_configured`, so upstream's
@@ -200,7 +201,8 @@ the curated one.
 |---|---|
 | `cognito.py` | `PlaneCognitoProvider(AWSCognitoProvider)` — captures the Cognito **id_token** and stashes `{id_token, email, cognito:username}` under the issued JWT's `upstream_claims`. |
 | `refresh.py` | Client refresh hardening the Cognito provider composes: overlapping refreshes of one refresh token are serialised on FastMCP's per-upstream-token lock, and a duplicate presenting a just-rotated refresh token gets the newest tokens already issued (10s in-process replay, same client only, `expires_in` aged). A transient upstream failure (transport error, 5xx, 429) answers `503 temporarily_unavailable` with `Retry-After` and the `/token` CORS headers instead of `invalid_grant`, leaving the session intact for a retry. |
-| `session_log.py` | Token-free, email-free `key=value` context for a dead MCP session, copied verbatim from outline-mcp so one grep covers both: `sub`, `username` (mPass id), `client_id`, `session_age` (`NdHHhMMmSSs` since the original login, from `UpstreamTokenSet.created_at`), `upstream_token` (8-hex sha256 prefix), `error`, `status`, `oauth_error`, `detail`; its `describe_*` functions never raise. `cognito.py` logs it at WARNING under one prefix, `grep 'MCP session'`: `MCP session refresh failed (client):` (plus `retryable=true\|false`), `MCP session refresh failed (background):`, `MCP session rejected (401):` and `MCP session refresh token unknown:`, with `session_lookup=timeout\|missing` when the 1s-bounded store read did not find the session. |
+| `bearer.py` | `classify` — names why a FastMCP token failed `JWTIssuer.verify_token` (`expired` with `since_exp`, `wrong_token_use`, `wrong_issuer`/`wrong_audience`, `bad_signature_or_malformed`, whose claims are never read); public API only, a bad signature is told apart by `JoseError` subclass. `jti_prefix` is the one `jti`-prefix helper. |
+| `session_log.py` | Token-free, email-free `key=value` context for a dead MCP session, copied verbatim from outline-mcp so one grep covers both: `sub`, `username` (mPass id), `client_id`, `session_age` (`NdHHhMMmSSs` since the original login, from `UpstreamTokenSet.created_at`), `upstream_token` (8-hex sha256 prefix), `error`, `status`, `oauth_error`, `detail`; its `describe_*` functions never raise. `cognito.py` logs it at WARNING under one prefix, `grep 'MCP session'`: `MCP session refresh failed (client):` (plus `retryable=true\|false`), `MCP session refresh failed (background):`, `MCP session rejected (401):` (`reason=jti_unknown\|session_missing\|upstream_rejected\|timeout`, `access_jti`) and `MCP session refresh token unknown:` (`token_hash`, matching FastMCP's `Refresh token not found` line, and `reason=not_stored\|client_mismatch\|expired\|bad_signature_or_malformed\|...`), with `session_lookup=timeout\|missing` when the 1s-bounded store read did not find the session; `MCP session token revoke failed:` (`error`) at WARNING. At INFO: `MCP session bearer rejected:` (the `bearer.py` reason; `wrong_token_use` at DEBUG, since only the SDK revocation probe presents a refresh token to `load_access_token`), `MCP session token revoked:` after the revocation succeeds (`token_hash` for refresh tokens only; an access token there is the upstream Cognito token), `MCP session issued:` and `MCP session rotated:` (`access_jti`, `refresh` and `predecessor` hashes), so a refused refresh token whose `token_hash` equals an earlier `predecessor=` was one already rotated (FOSS-870). |
 | `client.py` | `bearer_for(token, claims)` (forwards the id_token), `plane_request_auth()` (base_url + headers for raw **app-API** calls). |
 | `apitoken.py` | Mints/caches a Plane `APIToken` and builds the dual-header `PlaneClient` (see "The `/api/v1` 401 fix"). |
 | `selfhosted.py` | `SelfHostedPlaneClient` — normalises the self-hosted API's response shapes (bare UUID `assignees`/`labels`, expanded `parent: {}`, bare-list cycles) and serves plane-sdk 0.3's Cloud-only routes from the self-hosted ones: `*-lite` lists → `projects/`, `cycles/`, `modules/`, `members/` (name and email filters applied here); `dependencies/` → `relations/`; custom relations → none; both relation removes → the app route `issues/<id>/remove-relation/` (`remove_relation`: checks the pair against `relations/` first, refuses an API-key-only connection and a sign-in redirect); the workspace-wide work-item list and the workspace state catalogue → an error naming `project_id`. |
@@ -217,8 +219,10 @@ the curated one.
 | `inject.py` | `add_workspace_arg(mcp)` — injects an optional `workspace_slug` arg onto every workspace-scoped tool without editing tool files. |
 | `tools.py` | `register_moneta_tools(mcp)` — the one fork tool, `list_workspaces`. |
 | `visibility.py` | `apply_tool_visibility(mcp)` — exposes only the curated resources and actions in `ENABLED_ACTIONS` (see "Tool visibility"). |
+| `header.py` | `header_base_url()` / `base_url_for(auth_method)`: `PLANE_HEADER_INTERNAL_BASE_URL` for the PAT header route in Cognito mode, the shared base for every other path; `refuses_proxied_caller(headers)`, the forwarding-header check both guards share. |
+| `header_guard.py` | `InternalCallerGuard`: while `PLANE_HEADER_INTERNAL_BASE_URL` is set, the Cognito-mode `/http/api-key` mount answers 403 to any request carrying a forwarding header, which Traefik always adds and the in-bundle access-agent never sends. |
 | `storage.py` | `build_oauth_storage()` — Valkey **DB 12** + Fernet for the Cognito provider's OAuth state (via `MCP_OAUTH_STORAGE_URL`). |
-| `http.py` | `enabled()` / `run()` — the Cognito HTTP server entry point + self-contained JSON logging. |
+| `http.py` | `enabled()` / `build_app()` / `run()` — the Cognito HTTP server entry point (`build_app` mounts the guarded header route and the Cognito app) + self-contained JSON logging. |
 
 ## Cognito / mPass identity relay
 
@@ -340,11 +344,13 @@ There is no runtime discovery layer: an LLM sees the real surface on connect and
 | Variable | Purpose |
 |---|---|
 | `COGNITO_USER_POOL_ID` | Cognito user pool; **its presence switches http mode into Cognito mode** (`moneta.http.enabled()`). |
+| `OIDC_ISSUER_URL` | FOSS-891: an https OIDC issuer (Moneta's central broker) **instead of** `COGNITO_USER_POOL_ID`; also switches Cognito mode on (`moneta.issuer`). Discovery and JWKS from the issuer; upstream access tokens need `aud == OIDC_CLIENT_ID` and `token_use == access`; public PKCE client, so `OIDC_CLIENT_SECRET` is refused and `MCP_JWT_SIGNING_KEY` is required. |
 | `AWS_REGION` | Cognito region (e.g. `ap-southeast-1`). |
 | `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | Cognito app client (confidential). Secret also derives the Fernet key for OAuth-state + api-token caches. |
 | `MCP_OAUTH_STORAGE_URL` | `redis://valkey:6379/12` — Valkey DB 12, Fernet-encrypted OAuth state + minted-token cache. |
 | `MCP_JWT_SIGNING_KEY` | FastMCP token signing; fallback Fernet key material for public/PKCE clients. |
 | `PLANE_BASE_URL` | Public mPass URL (e.g. `https://pm.foss.local.dev`); used for both app routes and `/api/v1`. |
+| `PLANE_HEADER_INTERNAL_BASE_URL` | Opt-in plane-api URL (e.g. `http://plane-api:8000`) for the PAT header route `/http/api-key` only: key validation, its tool calls and its app-API calls. Honoured only in Cognito mode; unset keeps `PLANE_INTERNAL_BASE_URL`. Set it only where `/http/api-key` is not publicly routed. While set, the route refuses any request carrying `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP` or `Forwarded` (in `InternalCallerGuard` and in `PlaneHeaderAuthProvider.verify_token`), so callers must never send them. The Cognito path never uses it. |
 | `REQUESTS_CA_BUNDLE` | Devstack mkcert CA, so `requests`/plane-sdk trust the self-signed cert. |
 | `MCP_LOG_LEVEL` | `DEBUG` raises the fastmcp/moneta loggers (debug traces gate on `moneta.http._configure_logging`). |
 | `PLANE_MCP_ENABLED_TOOLS` | Optional comma-separated resource or retired tool names; **replaces** `ENABLED_ACTIONS` (see "Tool visibility"). Unset in devstack. |
