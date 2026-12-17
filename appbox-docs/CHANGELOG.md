@@ -19,6 +19,8 @@ policy or operator has to act on under **Behaviour changes**.
   remove route). Cognito connections only; API-key connections are refused with a reason.
   Where two items share more than one relation, each call removes the most recently created one.
   ([FOSS-495](https://pm.moneta.askii.ai/moneta/browse/FOSS-495/), #38)
+- `workitem_relation delete` first checks that `workitem_id` is in `project_id` (a project-scoped v1
+  work-item read) and refuses otherwise, because Plane's relation routes do not check the project. (#38)
 
 ### Behaviour changes
 

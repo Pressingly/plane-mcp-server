@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from plane.errors.errors import HttpError
 from requests import Response
 
 import plane_mcp.client as client_module
@@ -212,11 +213,14 @@ REMOVE_URL = f"https://pm.example/api/workspaces/acme/projects/{PROJECT}/issues/
 BLOCKED_BY_OTHER = {"blocked_by": [{"issue_id": OTHER, "project_id": PROJECT}], "relates_to": []}
 
 
-def response(status: int, headers: dict[str, str] | None = None) -> Response:
+ITEM_IN_PROJECT = {"id": ITEM, "project": PROJECT}
+
+
+def response(status: int, headers: dict[str, str] | None = None, content: bytes = b"") -> Response:
     reply = Response()
     reply.status_code = status
     reply.headers.update(headers or {})
-    reply._content = b""
+    reply._content = content
     return reply
 
 
@@ -224,6 +228,7 @@ class FakeSession:
     def __init__(self, reply: Response) -> None:
         self.reply = reply
         self.posts: list[dict[str, Any]] = []
+        self.work_item_reads: list[tuple[str, Any]] = []
 
     def post(self, url: str, **kwargs: Any) -> Response:
         self.posts.append({"url": url, **kwargs})
@@ -242,12 +247,25 @@ def wire_signed_in(
     fake: FakeRelations,
     reply: Response,
     client: SelfHostedPlaneClient | None = None,
+    work_item: Any = ITEM_IN_PROJECT,
 ) -> FakeSession:
-    """Fake the relation reads and app-route posts of ``client`` (signed in by default)."""
+    """Fake the work-item and relation reads and app-route posts of ``client`` (signed in by default).
+
+    ``work_item`` answers the v1 work-item read, or is raised when it is an exception.
+    """
     client = client or signed_in_client()
     session = FakeSession(reply)
+
+    def get(endpoint: str, params: Any = None) -> Any:
+        if endpoint.endswith("/relations"):
+            return fake.get(endpoint, params)
+        session.work_item_reads.append((endpoint, params))
+        if isinstance(work_item, Exception):
+            raise work_item
+        return work_item
+
     for resource in (client.work_items.dependencies, client.work_items.custom_relations):
-        monkeypatch.setattr(resource, "_get", fake.get)
+        monkeypatch.setattr(resource, "_get", get)
         monkeypatch.setattr(resource, "session", session)
     context = PlaneClientContext(client=client, workspace_slug="acme")
     for module in (client_module, relation_tools):
@@ -280,6 +298,7 @@ def test_delete_posts_the_pair_to_the_remove_relation_route(server, monkeypatch,
     session = wire_signed_in(monkeypatch, fake, response(204))
 
     assert call(server, tool, args) is None
+    assert session.work_item_reads == [(f"acme/projects/{PROJECT}/work-items/{ITEM}", {"fields": "id,project"})]
     assert fake.gets == [(f"acme/projects/{PROJECT}/work-items/{ITEM}/relations", None)]
     assert len(session.posts) == 1
     post = session.posts[0]
@@ -315,8 +334,76 @@ def test_delete_on_an_api_key_connection_is_refused_before_any_request(server, m
 
     with pytest.raises(ToolError, match="needs a signed-in"):
         call(server, *DELETE_CALLS[0])
+    assert session.work_item_reads == []
     assert fake.gets == []
     assert session.posts == []
+
+
+@pytest.mark.parametrize(
+    "work_item",
+    [
+        HttpError("HTTP 404: Not Found", 404, {"error": "Not found"}),
+        {"id": ITEM, "project": "99999999-9999-9999-9999-999999999999"},
+        {"id": OTHER, "project": PROJECT},
+    ],
+    ids=["not-found-in-project", "other-project", "other-item"],
+)
+def test_a_work_item_outside_the_project_is_refused_before_any_relation_call(server, monkeypatch, work_item):
+    fake = FakeRelations(BLOCKED_BY_OTHER)
+    session = wire_signed_in(monkeypatch, fake, response(204), work_item=work_item)
+
+    with pytest.raises(ToolError, match=f"Work item {ITEM} is not in project {PROJECT}"):
+        call(server, *DELETE_CALLS[0])
+    assert fake.gets == []
+    assert session.posts == []
+
+
+def test_an_uppercase_work_item_id_still_matches_its_project(server, monkeypatch):
+    session = wire_signed_in(monkeypatch, FakeRelations(BLOCKED_BY_OTHER), response(204))
+
+    call(
+        server,
+        "workitem_relation",
+        {"action": "delete", "project_id": PROJECT.upper(), "workitem_id": ITEM.upper(), "related_workitem_id": OTHER},
+    )
+
+    assert len(session.posts) == 1
+
+
+def test_a_failed_work_item_read_surfaces_its_status(server, monkeypatch):
+    fake = FakeRelations(BLOCKED_BY_OTHER)
+    session = wire_signed_in(
+        monkeypatch, fake, response(204), work_item=HttpError("HTTP 403: Forbidden", 403, {"error": "denied"})
+    )
+
+    with pytest.raises(ToolError, match="403"):
+        call(server, *DELETE_CALLS[0])
+    assert session.posts == []
+
+
+def test_a_sign_in_page_from_the_work_item_read_is_reported_as_sign_in(server, monkeypatch):
+    session = wire_signed_in(
+        monkeypatch, FakeRelations(BLOCKED_BY_OTHER), response(204), work_item="<html><body>Sign in</body></html>"
+    )
+
+    with pytest.raises(ToolError, match="needs a signed-in"):
+        call(server, *DELETE_CALLS[0])
+    assert session.posts == []
+
+
+def test_a_200_sign_in_page_from_the_remove_route_is_not_reported_as_a_removal(server, monkeypatch):
+    page = response(200, {"content-type": "text/html; charset=utf-8"}, b"<html><body>Sign in</body></html>")
+    wire_signed_in(monkeypatch, FakeRelations(BLOCKED_BY_OTHER), page)
+
+    with pytest.raises(ToolError, match="needs a signed-in"):
+        call(server, *DELETE_CALLS[0])
+
+
+def test_any_other_success_status_from_the_remove_route_is_not_reported_as_a_removal(server, monkeypatch):
+    wire_signed_in(monkeypatch, FakeRelations(BLOCKED_BY_OTHER), response(200, {"content-type": "application/json"}))
+
+    with pytest.raises(ToolError, match=r"unexpected response \(HTTP 200\)"):
+        call(server, *DELETE_CALLS[0])
 
 
 def test_a_redirect_to_sign_in_is_not_reported_as_a_removal(server, monkeypatch):

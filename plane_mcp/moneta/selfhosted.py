@@ -75,6 +75,7 @@ from plane.models.work_items import (
     WorkItemWithRelationType,
 )
 from plane.models.workspaces import PaginatedWorkspaceMemberResponse
+from requests import Response
 
 RELATIONS_ALWAYS_EXPANDED = ("assignees", "labels")
 
@@ -101,6 +102,16 @@ ALREADY_REMOVED_TEMPLATE = (
 NOT_A_WORK_ITEM_ID = (
     "related_workitem_id must be a work item UUID, not {value!r}. "
     "`workitem retrieve_by_identifier` turns an identifier like FOSS-12 into one."
+)
+
+NOT_IN_PROJECT_TEMPLATE = (
+    "Work item {item} is not in project {project}, so no relation was removed. "
+    "Pass the project_id of the project the work item belongs to."
+)
+
+UNEXPECTED_REMOVAL_RESPONSE = (
+    "Plane answered the relation removal with an unexpected response (HTTP {status}), "
+    "so it may not have been removed. `workitem_relation list` shows whether it is still there."
 )
 
 SIGNED_IN_ONLY = (
@@ -238,12 +249,50 @@ def canonical_work_item_id(value: str) -> str:
 
 
 def relation_type_with(groups: Mapping[str, list[Mapping[str, Any]]], related_id: str) -> str | None:
-    """The first relation type, from this work item's side, under which ``related_id`` is listed."""
+    """The first relation type, from this work item's side, under which ``related_id`` is listed.
+
+    Where the pair shares more than one relation, Plane removes the most recently
+    created one, which may not be the type returned here, so the removal's activity
+    entry can then be labelled with the other type.
+    """
     return next((kind for kind, entries in groups.items() if any(e.get("id") == related_id for e in entries)), None)
 
 
 def _relations_route(workspace_slug: str, project_id: str, work_item_id: str) -> str:
     return f"{workspace_slug}/projects/{project_id}/work-items/{work_item_id}/relations"
+
+
+def _work_item_route(workspace_slug: str, project_id: str, work_item_id: str) -> str:
+    return f"{workspace_slug}/projects/{project_id}/work-items/{work_item_id}"
+
+
+def _ensure_in_project(resource: BaseResource, workspace_slug: str, project_id: str, work_item_id: str) -> None:
+    """Refuse unless ``work_item_id`` belongs to ``project_id``.
+
+    Neither ``relations/`` nor the remove route checks that the work item is in the
+    project in the URL, so a removal would otherwise reach a work item in any project
+    the caller can reach. The v1 work-item read is scoped to the project.
+    """
+    not_in_project = ToolError(NOT_IN_PROJECT_TEMPLATE.format(item=work_item_id, project=project_id))
+    try:
+        work_item = resource._get(
+            _work_item_route(workspace_slug, project_id, work_item_id), params={"fields": "id,project"}
+        )
+    except HttpError as error:
+        if error.status_code == 404:
+            raise not_in_project from None
+        raise
+    if not isinstance(work_item, Mapping):
+        raise ToolError(SIGNED_IN_ONLY)
+    if not _same_id(work_item.get("project"), project_id) or not _same_id(work_item.get("id"), work_item_id):
+        raise not_in_project
+
+
+def _same_id(listed: Any, given: str) -> bool:
+    try:
+        return UUID(str(listed)) == UUID(str(given))
+    except ValueError:
+        return False
 
 
 def _relation_groups(
@@ -272,14 +321,17 @@ def remove_relation(
     The body carries ``relation_type`` from this work item's side, as the web app
     sends it: the route ignores it, but the activity entry it queues is labelled
     with it. Redirects are not followed: a redirect means the request never got past the
-    sign-in proxy, and following it would turn the POST into a GET that succeeds.
+    sign-in proxy, and following it would turn the POST into a GET that succeeds;
+    for the same reason only a 204 counts as a removal.
     A 500 is what the route answers when the relation vanished after the check (a
     concurrent removal, or a lagging read replica), so it is re-checked before it is
-    reported as a failure.
+    reported as a failure. The work item is first checked to be in ``project_id``,
+    because neither Plane route checks it.
     """
     if not resource.config.access_token:
         raise ToolError(SIGNED_IN_ONLY)
     related_id = canonical_work_item_id(related_work_item_id)
+    _ensure_in_project(resource, workspace_slug, project_id, work_item_id)
     relation_type = relation_type_with(_relation_groups(resource, workspace_slug, project_id, work_item_id), related_id)
     if relation_type is None:
         raise ToolError(NO_RELATION_TEMPLATE.format(item=work_item_id, related=related_id))
@@ -295,6 +347,16 @@ def remove_relation(
     if response.status_code == 500 and _pair_is_gone(resource, workspace_slug, project_id, work_item_id, related_id):
         raise ToolError(ALREADY_REMOVED_TEMPLATE.format(item=work_item_id, related=related_id))
     resource._handle_response(response)
+    _require_no_content(response)
+
+
+def _require_no_content(response: Response) -> None:
+    """The route answers 204 on a removal; any other success means something else answered."""
+    if response.status_code == 204:
+        return
+    if "text/html" in response.headers.get("content-type", "").lower():
+        raise ToolError(SIGNED_IN_ONLY)
+    raise ToolError(UNEXPECTED_REMOVAL_RESPONSE.format(status=response.status_code))
 
 
 def _pair_is_gone(
