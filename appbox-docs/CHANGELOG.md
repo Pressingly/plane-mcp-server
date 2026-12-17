@@ -12,6 +12,8 @@ policy or operator has to act on under **Behaviour changes**.
 
 ## Unreleased
 
+## v26.12.2 (2026-12-17)
+
 ### Added
 
 - `workitem_relation delete` removes a relation between two work items, from either side and whatever
